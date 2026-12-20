@@ -113,15 +113,20 @@ class SpikeEngine(
 
     // ---------------------------------------------------------------- S5
     fun checkRoute() {
-        route = WatchAudioRoute(act)
-        val ok = route!!.open()
-        result("S5", ok, "SCO open=$ok · sampleRate=${route!!.sampleRate} " +
-                "(16000 = wideband/mSBC, 8000 = narrowband/CVSD) · mode=${am.mode}")
-        if (!ok) {
-            log("   ⚠ setCommunicationDevice(TYPE_BLUETOOTH_SCO) gagal:")
-            log("     - jam tidak terhubung HFP, atau")
-            log("     - sedang ada panggilan telepon aktif (SCO dipakai sistem).")
-        }
+        // WatchAudioRoute.open() menunggu SCO + retry (Thread.sleep hingga ~3,5 dtk),
+        // jadi jalankan di thread sendiri: kalau di main thread UI freeze / ANR.
+        Thread(Runnable {
+            val r = WatchAudioRoute(act)
+            route = r
+            val ok = r.open()
+            result("S5", ok, "SCO open=$ok · sampleRate=${r.sampleRate} " +
+                    "(16000 = wideband/mSBC, 8000 = narrowband/CVSD) · mode=${am.mode}")
+            if (!ok) {
+                log("   ⚠ setCommunicationDevice(TYPE_BLUETOOTH_SCO) gagal:")
+                log("     - jam tidak terhubung HFP, atau")
+                log("     - sedang ada panggilan telepon aktif (SCO dipakai sistem).")
+            }
+        }, "AgentCall-S5").start()
     }
 
     // ---------------------------------------------------------------- S6

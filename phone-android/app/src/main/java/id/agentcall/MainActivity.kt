@@ -18,6 +18,7 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * SPIKE Phase 0 — "apakah jam bisa dipakai sebagai mic+speaker untuk sesi AI?"
@@ -70,11 +71,15 @@ class MainActivity : Activity() {
                     try {
                         val (wav, heard) = WatchVoiceRelay.askOnce(this@MainActivity, 8)
                         out.append("Didengar: $heard\nJawaban: ${wav.size} byte WAV → kirim ke jam.\n")
-                        WearEngineHelper.sendFileToWatch(
-                            this@MainActivity, wav, "jawab.wav"
-                        ) { ok, err ->
-                            runOnUiThread {
-                                out.append(if (ok) "Kirim ke jam: OK\n" else "Kirim ke jam GAGAL: $err\n")
+                        // sendFileToWatch memakai reflection + menunggu device (hingga 5 s):
+                        // jangan dijalankan di main thread.
+                        withContext(Dispatchers.IO) {
+                            WearEngineHelper.sendFileToWatch(
+                                this@MainActivity, wav, "jawab.wav"
+                            ) { ok, err ->
+                                runOnUiThread {
+                                    out.append(if (ok) "Kirim ke jam: OK\n" else "Kirim ke jam GAGAL: $err\n")
+                                }
                             }
                         }
                         WatchBridge.pushState(this@MainActivity, "speaking")

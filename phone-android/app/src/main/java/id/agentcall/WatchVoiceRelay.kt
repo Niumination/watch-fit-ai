@@ -18,8 +18,12 @@ import okhttp3.RequestBody.Companion.asRequestBody
  * Jalur A: mic HP -> gateway /ask-audio -> file jawaban -> P2P ke jam.
  *
  * Dipicu dari app jam ({cmd:ask}) atau tombol di HP. Merekam N detik dari
- * mic HP (bukan SCO — HFP mati di perangkat ini), mengirim WAV ke gateway,
+ * mic HP (bukan SCO — HFP mati di perangkat ini), mengirim rekaman ke gateway,
  * menerima WAV jawaban, meneruskannya ke jam via Wear Engine file transfer.
+ *
+ * Catatan format: MediaRecorder menghasilkan **MP4/AAC**, bukan WAV, jadi file
+ * rekaman dinamai `.m4a` dan dikirim sebagai `audio/mp4` (gateway mendekode lewat
+ * ffmpeg). Rekaman adalah data pribadi: file dihapus setelah request selesai.
  */
 object WatchVoiceRelay {
 
@@ -32,7 +36,7 @@ object WatchVoiceRelay {
         .build()
 
     /**
-     * Rekam [secs] detik dari mic HP ke WAV 16 kHz mono, kirim ke gateway,
+     * Rekam [secs] detik dari mic HP (MP4/AAC), kirim ke gateway,
      * kembalikan Pair(wavJawaban, transkripMasuk).
      */
     suspend fun askOnce(
@@ -40,42 +44,50 @@ object WatchVoiceRelay {
         secs: Int = 8,
         agent: String = Config.defaultAgent,
     ): Pair<ByteArray, String> = withContext(Dispatchers.IO) {
-        val wavIn = recordMic(ctx, secs)
-        val device = Config.deviceId(ctx)
         val secret = TokenStore.getDeviceSecret(ctx)
         if (secret.isBlank()) throw IllegalStateException("device secret kosong — isi di TokenStore dulu")
+        val device = Config.deviceId(ctx)
 
-        val body = MultipartBody.Builder().setType(MultipartBody.FORM)
-            .addFormDataPart("device", device)
-            .addFormDataPart("token", secret)
-            .addFormDataPart("agent", agent)
-            .addFormDataPart(
-                "audio", wavIn.name,
-                wavIn.asRequestBody("audio/mp4".toMediaType()))
-            .build()
-        val req = Request.Builder()
-            .url(Config.gatewayUrl.replaceFirst("wss://", "https://").replaceFirst("/ws", "/ask-audio"))
-            .post(body)
-            .build()
-        val resp = http.newCall(req).execute()
-        Log.i(TAG, "askOnce: POST ${req.url} -> ${resp.code}")
-        resp.use {
-            if (!it.isSuccessful) throw IllegalStateException("gateway ${it.code}: ${it.body?.string()?.take(200)}")
-            val out = it.body?.bytes() ?: byteArrayOf()
-            val transcriptIn = it.header("X-Transcript-In").orEmpty()
-            val transcriptOut = it.header("X-Transcript-Out").orEmpty()
-            WatchBridge.pushTranscript(ctx, transcriptOut.ifBlank { "(jawaban suara tanpa teks)" })
-            Log.i(TAG, "askOnce ok: in='${transcriptIn.take(80)}' wav=${out.size}B")
-            out to transcriptIn
+        val recording = recordMic(ctx, secs)
+        try {
+            val body = MultipartBody.Builder().setType(MultipartBody.FORM)
+                .addFormDataPart("device", device)
+                .addFormDataPart("token", secret)
+                .addFormDataPart("agent", agent)
+                .addFormDataPart(
+                    "audio", recording.name,
+                    recording.asRequestBody("audio/mp4".toMediaType()))
+                .build()
+            val req = Request.Builder()
+                .url(Config.gatewayUrl.replaceFirst("wss://", "https://").replaceFirst("/ws", "/ask-audio"))
+                .post(body)
+                .build()
+            val resp = http.newCall(req).execute()
+            Log.i(TAG, "askOnce: POST ${req.url} -> ${resp.code}")
+            resp.use {
+                if (!it.isSuccessful) throw IllegalStateException("gateway ${it.code}: ${it.body?.string()?.take(200)}")
+                val out = it.body?.bytes() ?: byteArrayOf()
+                // Header transkrip = percent-encoded UTF-8 (lihat gateway/app/protocol.md);
+                // membacanya mentah akan menampilkan "%E2%80%94" di jam.
+                val transcriptIn = TokenStore.decodeTranscriptHeader(it.header("X-Transcript-In"))
+                val transcriptOut = TokenStore.decodeTranscriptHeader(it.header("X-Transcript-Out"))
+                WatchBridge.pushTranscript(ctx, transcriptOut.ifBlank { "(jawaban suara tanpa teks)" })
+                Log.i(TAG, "askOnce ok: in='${transcriptIn.take(80)}' wav=${out.size}B")
+                out to transcriptIn
+            }
+        } finally {
+            // Jangan tinggalkan rekaman suara user di cache (aturan privasi di gateway/README.md).
+            if (!recording.delete()) Log.w(TAG, "gagal hapus rekaman sementara: ${recording.name}")
         }
     }
 
     private suspend fun recordMic(ctx: Context, secs: Int): File = withContext(Dispatchers.IO) {
-        val out = File(ctx.cacheDir, "tanya_${System.currentTimeMillis()}.wav")
+        val out = File(ctx.cacheDir, "tanya_${System.currentTimeMillis()}.m4a")
         val rec = if (Build.VERSION.SDK_INT >= 31) {
             MediaRecorder(ctx)
         } else {
-            @Suppress("DEPRECATION") MediaRecorder()
+            @Suppress("DEPRECATION")
+            MediaRecorder()
         }
         rec.apply {
             setAudioSource(MediaRecorder.AudioSource.MIC)
