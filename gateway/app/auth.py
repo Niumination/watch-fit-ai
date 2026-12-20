@@ -9,8 +9,18 @@ import hmac
 import os
 import time
 
-SECRET = os.environ.get("GATEWAY_SECRET", "dev-secret-change-me")
+DEFAULT_SECRET = "dev-secret-change-me"
+SECRET = os.environ.get("GATEWAY_SECRET") or DEFAULT_SECRET
 DEVICES: dict[str, str] = {}  # device_id -> sha256(token)
+
+
+def using_default_secret() -> bool:
+    """True bila GATEWAY_SECRET belum diset (token sesi bisa dipalsukan siapa pun).
+
+    main.py memanggil ini saat startup untuk memberi peringatan keras, alih-alih
+    diam-diam berjalan dengan secret yang tertulis di source code publik.
+    """
+    return SECRET == DEFAULT_SECRET
 
 
 def _h(v: str) -> str:

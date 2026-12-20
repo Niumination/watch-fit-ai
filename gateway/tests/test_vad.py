@@ -58,6 +58,15 @@ def test_energy_vad_pre_buffer():
 
 
 def test_create_vad_factory():
-    from app.vad import create_vad, EnergyVad, SileroVad
+    from app.vad import create_vad, EnergyVad
     assert isinstance(create_vad("energy"), EnergyVad)
-    assert isinstance(create_vad("silero"), SileroVad)
+
+
+def test_silero_backend_is_honest_about_not_being_implemented(caplog):
+    """Regresi: dulu VAD_BACKEND=silero memuat ONNX tapi tidak pernah memakainya."""
+    import logging
+    from app.vad import create_vad, EnergyVad
+    with caplog.at_level(logging.WARNING, logger="gateway.vad"):
+        v = create_vad("silero")
+    assert isinstance(v, EnergyVad)
+    assert any("belum diimplementasikan" in r.getMessage() for r in caplog.records), caplog.text

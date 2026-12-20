@@ -15,6 +15,7 @@ import io
 import logging
 import os
 import shutil
+import threading
 import wave
 from typing import AsyncIterator
 
@@ -26,6 +27,12 @@ log = logging.getLogger("gateway.tts")
 
 _CHUNK = 4096
 
+# Model piper dimuat SEKALI lalu dipakai ulang. Sebelumnya `PiperVoice.load()`
+# dipanggil di dalam setiap sintesis (per kalimat!) -> ~1-2 s + churn memori
+# setiap giliran, padahal target "suara pertama < 1,2 s".
+_PIPER_VOICES: dict[str, object] = {}
+_PIPER_LOCK = threading.Lock()          # PiperVoice tidak thread-safe
+
 
 async def stream_pcm16(text: str, sample_rate: int = 16_000) -> AsyncIterator[bytes]:
     wav = await _synth_wav(text)
@@ -34,7 +41,9 @@ async def stream_pcm16(text: str, sample_rate: int = 16_000) -> AsyncIterator[by
 
 
 async def _synth_wav(text: str) -> bytes:
-    backend = os.environ.get("TTS_BACKEND", "tone").lower()
+    # .strip(): nilai env_file sering membawa spasi/komentar; tanpa strip backend
+    # "dikenali sebagai tidak dikenal" lalu jatuh ke hening tanpa penjelasan.
+    backend = (os.environ.get("TTS_BACKEND") or "tone").strip().lower()
 
     if backend == "null":
         return _silence_wav(0.3)
@@ -49,6 +58,7 @@ async def _synth_wav(text: str) -> bytes:
         return await _edge(text)
     if backend == "gemini":
         return await _gemini(text)
+    log.warning("TTS_BACKEND '%s' tidak dikenal; memakai hening 0,3 s", backend)
     return _silence_wav(0.3)
 
 
@@ -87,14 +97,18 @@ async def _piper(text: str) -> bytes:
 
     def _gen() -> bytes:
         from piper import PiperVoice
-        voice = PiperVoice.load(model)
-        buf = io.BytesIO()
-        with _wave.open(buf, "wb") as w:
-            w.setnchannels(1)
-            w.setsampwidth(2)
-            w.setframerate(voice.config.sample_rate)
-            voice.synthesize(text, w)
-        return buf.getvalue()
+        with _PIPER_LOCK:
+            voice = _PIPER_VOICES.get(model)
+            if voice is None:
+                voice = PiperVoice.load(model)
+                _PIPER_VOICES[model] = voice
+            buf = io.BytesIO()
+            with _wave.open(buf, "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(voice.config.sample_rate)
+                voice.synthesize(text, w)
+            return buf.getvalue()
 
     return await asyncio.to_thread(_gen)
 

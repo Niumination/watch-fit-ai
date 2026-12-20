@@ -1,0 +1,13 @@
+# Dependensi minimal untuk menjalankan test gateway di CI.
+#
+# Kenapa terpisah dari requirements-dev.txt: file itu menarik `-r requirements.txt`
+# (faster-whisper + piper + edge-tts + numpy). Test tidak butuh itu — semua backend
+# berat di-import lazy di dalam fungsinya — sehingga CI tetap < 1 menit.
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+httpx==0.28.1
+python-multipart==0.0.20
+websockets==14.1
+pytest==8.3.4
+pytest-asyncio==0.25.2
+pytest-timeout==2.3.1

@@ -1,0 +1,15 @@
+# Tanpa file ini, context build memuat models/ (ratusan MB ONNX), .venv, dan cache
+# Python — build jadi lambat dan berisiko menyalin file yang tidak seharusnya.
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+models/
+tests/
+tools/
+.env
+.env.*
+!.env.example
+*.log

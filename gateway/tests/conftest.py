@@ -5,6 +5,8 @@ os.environ.setdefault("GATEWAY_SECRET", "test")
 os.environ.setdefault("ASR_BACKEND", "stub")
 os.environ.setdefault("TTS_BACKEND", "tone")
 os.environ.setdefault("DEFAULT_AGENT", "echo")
+# auth.py membaca DEVICE_TOKENS saat import; tanpa ini semua request /ask-audio -> 401.
+os.environ.setdefault("DEVICE_TOKENS", "test-dev:rahasia")
 os.environ.pop("OPENCODE_URL", None)      # paksa registry jatuh ke echo untuk tes default
 
 import pytest  # noqa: E402

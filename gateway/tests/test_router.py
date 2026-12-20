@@ -10,7 +10,7 @@ def specs():
 
 @pytest.mark.parametrize("phrase,expected", [
     ("pindah ke opencode", "opencode"),
-    ("ganti agent ke openmausbot", "openmausbot"),
+    ("ganti agent ke openmausbot", "omb"),
     ("pakai deepseek dong", "deepseek-harness"),
     ("switch to gemini", "gemini"),
     ("gunakan echo", "echo"),
@@ -35,6 +35,13 @@ def test_plain_question_is_not_a_switch(specs):
 
 def test_meta_question(specs):
     assert router.route("agent apa ini", specs, current="opencode").meta is True
+
+
+def test_alias_switch_is_deterministic(specs):
+    """'mausbot' harus selalu menuju agent yang sama (dulu ada dua entri dengan alias itu)."""
+    r1 = router.route("pindah ke mausbot", specs, current="echo")
+    r2 = router.route("pindah ke mausbot", specs, current="echo")
+    assert r1.switch_to is not None and r1.switch_to.id == r2.switch_to.id == "omb"
 
 
 def test_unknown_agent_falls_through(specs):

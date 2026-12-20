@@ -9,6 +9,7 @@ Backend yang didukung (pilih lewat env ASR_BACKEND):
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import logging
@@ -33,7 +34,7 @@ def _pcm_to_wav(pcm: bytes, rate: int) -> bytes:
 
 
 async def transcribe(pcm: bytes, sample_rate: int = 16_000, lang: str = "id") -> str:
-    backend = os.environ.get("ASR_BACKEND", "stub").lower()
+    backend = (os.environ.get("ASR_BACKEND") or "stub").strip().lower()
 
     if backend == "stub":
         secs = len(pcm) / 2 / max(1, sample_rate)
@@ -48,7 +49,11 @@ async def transcribe(pcm: bytes, sample_rate: int = 16_000, lang: str = "id") ->
     if backend == "gemini":
         return await _gemini(pcm, sample_rate, lang)
 
-    return _faster_whisper(pcm, sample_rate, lang)
+    if backend not in ("faster-whisper", "faster_whisper", "whisper"):
+        log.warning("ASR_BACKEND '%s' tidak dikenal; memakai faster-whisper", backend)
+    # faster-whisper itu CPU-bound & sinkron: jalankan di thread supaya event loop
+    # (sesi lain, heartbeat WS) tidak ikut membeku beberapa detik.
+    return await asyncio.to_thread(_faster_whisper, pcm, sample_rate, lang)
 
 
 async def _groq(pcm: bytes, rate: int, lang: str) -> str:

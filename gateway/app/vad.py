@@ -2,9 +2,8 @@
 
 Mendeteksi kapan pengguna mulai bicara dan kapan selesai bicara (endpointing).
 
-Mendukung 2 backend:
-  1. energy : deteksi energi RMS adaptif (cepat, hemat CPU, tanpa dependency ML)
-  2. silero : model deep learning ONNX (akurat terhadap noise latar & gerakan jam)
+Backend: hanya ``energy`` (deteksi energi RMS + hysteresis + pre-roll).
+``silero`` (ML/ONNX) BELUM diimplementasikan — lihat catatan di create_vad().
 """
 from __future__ import annotations
 
@@ -131,33 +130,22 @@ class EnergyVad(BaseVad):
         return None
 
 
-class SileroVad(BaseVad):
-    """Silero VAD via ONNX Runtime jika terpasang, jika tidak fallback ke Energy."""
-
-    def __init__(self, sample_rate: int = 16_000, model_path: str | None = None):
-        self.sample_rate = sample_rate
-        self.energy_fallback = EnergyVad(sample_rate=sample_rate)
-        self._session = None
-
-        path = model_path or os.environ.get("SILERO_ONNX_PATH", "")
-        if path and os.path.exists(path):
-            try:
-                import onnxruntime as ort
-                self._session = ort.InferenceSession(path)
-                log.info("Silero VAD ONNX aktif (%s)", path)
-            except Exception as e:
-                log.warning("Gagal memuat Silero ONNX (%s); pakai Energy VAD", e)
-
-    def reset(self) -> None:
-        self.energy_fallback.reset()
-
-    def feed(self, pcm_chunk: bytes) -> bytes | None:
-        # Jika ONNX belum ada/gagal dimuat, fallback mulus ke EnergyVad
-        return self.energy_fallback.feed(pcm_chunk)
-
-
 def create_vad(backend: str | None = None, sample_rate: int = 16_000) -> BaseVad:
-    b = (backend or os.environ.get("VAD_BACKEND", "energy")).lower()
-    if b == "silero":
-        return SileroVad(sample_rate=sample_rate)
+    """Pabrik VAD.
+
+    Hanya backend ``energy`` yang benar-benar ada. Backend ``silero`` sebelumnya
+    terlihat seperti didukung (ONNX dimuat) tetapi `feed()` selalu didelegasikan ke
+    EnergyVad — artinya ``VAD_BACKEND=silero`` tidak memberi akurasi apa pun selain
+    memboroskan memori. Daripada menipu, backend itu sekarang ditolak dengan
+    peringatan yang jelas sampai inferensi ONNX benar-benar diimplementasikan.
+    """
+    requested = (backend or os.environ.get("VAD_BACKEND", "energy")).strip().lower()
+    if requested in ("silero", "onnx"):
+        log.warning(
+            "VAD_BACKEND=%s belum diimplementasikan; memakai energy VAD. "
+            "Implementasi Silero butuh inferensi 512-sample per frame (lihat docs/01).",
+            requested,
+        )
+    elif requested not in ("energy", ""):
+        log.warning("VAD_BACKEND '%s' tidak dikenal; memakai energy VAD", requested)
     return EnergyVad(sample_rate=sample_rate)

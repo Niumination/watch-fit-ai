@@ -7,7 +7,7 @@ deterministik, dan gratis. LLM hanya dipakai kalau kamu memang mau routing seman
 Contoh yang dikenali (ID + EN):
   "pindah ke opencode"        -> switch opencode
   "pakai deepseek dong"       -> switch deepseek-harness
-  "ganti agent ke openmausbot"-> switch openmausbot
+  "ganti agent ke openmausbot"-> switch omb (OMB = OpenMausBot)
   "switch to gemini"          -> switch gemini
   "agent apa ini?"            -> meta (tidak mengganti agent)
 """

@@ -15,19 +15,51 @@ import json
 import logging
 import os
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from urllib.parse import quote
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query, UploadFile, File, Form
 from fastapi.responses import JSONResponse, Response
 
 from .adapters.base import AgentAdapter
 from .adapters.echo import EchoAgent
-from . import auth, tts, asr, formatter, dsp, registry, router, vad
+from . import auth, tts, asr, formatter, registry, router, vad
 
 log = logging.getLogger("gateway")
 logging.basicConfig(level=logging.INFO)
 
-app = FastAPI(title="AgentCall Voice Gateway", version="1.0")
+MAX_UPLOAD_BYTES = 2_000_000        # ~60 dtk PCM16 16k mono
+MAX_PENDING_TURNS = 4               # antrean giliran per sesi (cegah task menumpuk)
+
+
+def _warn_config() -> None:
+    """Peringatan startup untuk konfigurasi yang menghasilkan perilaku senyap/salah."""
+    if auth.using_default_secret():
+        log.warning(
+            "GATEWAY_SECRET belum diset (memakai nilai default) — token sesi bisa dipalsukan. "
+            "Set GATEWAY_SECRET sebelum dipakai di internet."
+        )
+    if not os.environ.get("DEVICE_TOKENS", "").strip():
+        log.warning(
+            "DEVICE_TOKENS kosong — semua perangkat akan ditolak 401. "
+            "Format: DEVICE_TOKENS='and-abc123:rahasia,and-def456:rahasia2'"
+        )
+    asr_backend = (os.environ.get("ASR_BACKEND") or "stub").strip().lower()
+    if asr_backend == "stub":
+        log.warning("ASR_BACKEND=stub — transkripsi PALSU (teks stub), bukan suara user.")
+    tts_backend = (os.environ.get("TTS_BACKEND") or "tone").strip().lower()
+    if tts_backend in ("tone", "null"):
+        log.warning("TTS_BACKEND=%s — jawaban tidak dibacakan (nada/hening).", tts_backend)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    _warn_config()
+    yield
+
+
+app = FastAPI(title="AgentCall Voice Gateway", version="1.1", lifespan=lifespan)
 
 
 def build_agent(name: str, session_id: str) -> AgentAdapter:
@@ -47,6 +79,7 @@ class Session:
     started_at: float = field(default_factory=time.time)
     turn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     vad_engine: vad.BaseVad = field(default_factory=lambda: vad.create_vad(sample_rate=16_000))
+    pending: set[asyncio.Task] = field(default_factory=set)
 
     def __post_init__(self):
         if self.rate != 16_000:
@@ -75,6 +108,28 @@ async def health():
     return {"ok": True}
 
 
+async def _read_limited(upload: UploadFile, limit: int) -> bytes | None:
+    """Baca upload per potongan, berhenti begitu melewati batas (jangan OOM)."""
+    buf = bytearray()
+    while True:
+        chunk = await upload.read(64 * 1024)
+        if not chunk:
+            return bytes(buf)
+        buf.extend(chunk)
+        if len(buf) > limit:
+            return None
+
+
+def _header_text(text: str) -> str:
+    """Header HTTP wajib latin-1; transkrip berisi UTF-8 bebas (em dash, emoji, kutip melengkung).
+
+    Kalau dikirim mentah, Starlette melempar UnicodeEncodeError -> 500. Jadi kita
+    percent-encode UTF-8 (murni ASCII, lossless). Klien harus men-decode
+    (Android: URLDecoder.decode; lihat app/protocol.md).
+    """
+    return quote(text, safe="")
+
+
 @app.post("/ask-audio")
 async def ask_audio(
     audio: UploadFile = File(...),
@@ -85,23 +140,25 @@ async def ask_audio(
     """Jalur A: HP kirim WAV rekaman mic HP -> kembali WAV jawaban + teks.
 
     Auth sama seperti WS (device + token). Ukuran maks ~2 MB (~60 dtk @16k mono).
+    Transkrip dikirim di header ``X-Transcript-In`` / ``X-Transcript-Out``
+    dalam bentuk percent-encoded UTF-8.
     """
     if not auth.verify_device(device, token):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
-    raw = await audio.read()
-    if len(raw) > 2_000_000:
+    raw = await _read_limited(audio, MAX_UPLOAD_BYTES)
+    if raw is None:
         return JSONResponse({"error": "file terlalu besar (maks 2 MB)"}, status_code=413)
-    pcm, rate = _wav_to_pcm16(raw)
+    pcm, rate = await _wav_to_pcm16(raw)
     if not pcm:
         return JSONResponse({"error": "format audio tak dikenal (kirim WAV/3GP/MP4)"}, status_code=415)
 
     try:
         text = await asr.transcribe(pcm, sample_rate=rate)
     except Exception as exc:
-        logging.getLogger("gateway.main").warning("ASR gagal (%s)", exc)
+        log.warning("ASR gagal (%s)", exc)
         text = ""
     if not text.strip():
-        text = "(tidak terdengar — coba lagi lebih dekat ke mic HP)"
+        text = "(tidak terdengar - coba lagi lebih dekat ke mic HP)"
 
     agent_name = agent or registry.default_agent()
     try:
@@ -109,16 +166,14 @@ async def ask_audio(
     except Exception as exc:
         # Agent default mati (mis. OPENCODE_URL tak ada) — jangan 500 ke HP;
         # balas dengan echo supaya jalur audio tetap terbukti.
-        logging.getLogger("gateway.main").warning(
-            "agent '%s' gagal dibangun (%s); pakai echo", agent_name, exc)
-        from .registry import EchoAgent
+        log.warning("agent '%s' gagal dibangun (%s); pakai echo", agent_name, exc)
         ag = EchoAgent()
     spoken: list[str] = []
     try:
         async for chunk in ag.stream(text):
             spoken.append(chunk)
     except Exception as exc:
-        logging.getLogger("gateway.main").warning("agent stream gagal (%s)", exc)
+        log.warning("agent stream gagal (%s)", exc)
     finally:
         try:
             await ag.aclose()
@@ -129,7 +184,11 @@ async def ask_audio(
     return Response(
         content=wav,
         media_type="audio/wav",
-        headers={"X-Transcript-In": text[:500], "X-Transcript-Out": full[:900]},
+        headers={
+            "X-Transcript-In": _header_text(text[:500]),
+            "X-Transcript-Out": _header_text(full[:900]),
+            "X-Transcript-Encoding": "percent-utf8",
+        },
     )
 
 
@@ -176,7 +235,7 @@ def _resample_linear(raw: bytes, src_rate: int, dst_rate: int) -> bytes:
     if n_in < 2 or src_rate == dst_rate:
         return a.tobytes()
     n_out = max(1, int(n_in * dst_rate / src_rate))
-    step = (n_in - 1) / (n_out - 1)
+    step = (n_in - 1) / (n_out - 1) if n_out > 1 else 0
     out = array.array("h")
     for j in range(n_out):
         pos = j * step
@@ -188,38 +247,64 @@ def _resample_linear(raw: bytes, src_rate: int, dst_rate: int) -> bytes:
     return out.tobytes()
 
 
-def _wav_to_pcm16(raw: bytes) -> tuple[bytes, int]:
-    """Decode WAV/3GP/MP4 via ffmpeg bila ada, else WAV PCM langsung."""
+def _decode_wav(raw: bytes) -> tuple[bytes, int] | None:
+    """Coba baca WAV PCM langsung (tanpa ffmpeg). None kalau bukan WAV yang bisa diparse."""
     import io
-    import shutil
-    import subprocess
     import wave
-    if raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
-        try:
-            with wave.open(io.BytesIO(raw), "rb") as w:
-                rate = w.getframerate()
-                n = w.getnchannels()
-                samp = w.getsampwidth()
-                frames = w.readframes(w.getnframes())
-                frames = _to_mono_s16(frames, samp, n)
-                if rate != 16_000:
-                    frames = _resample_linear(frames, rate, 16_000)
-                    rate = 16_000
-                return frames, rate
-        except Exception:
-            pass
-    if shutil.which("ffmpeg") is None:
-        return b"", 0
+    if not (raw[:4] == b"RIFF" and raw[8:12] == b"WAVE"):
+        return None
     try:
-        p = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
-             "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"],
-            input=raw, capture_output=True, timeout=30)
-        if p.returncode != 0 or not p.stdout:
-            return b"", 0
-        return p.stdout, 16_000
+        with wave.open(io.BytesIO(raw), "rb") as w:
+            rate = w.getframerate()
+            n = w.getnchannels()
+            samp = w.getsampwidth()
+            frames = w.readframes(w.getnframes())
     except Exception:
+        return None
+    frames = _to_mono_s16(frames, samp, n)
+    if rate != 16_000:
+        frames = _resample_linear(frames, rate, 16_000)
+        rate = 16_000
+    return frames, rate
+
+
+async def _wav_to_pcm16(raw: bytes) -> tuple[bytes, int]:
+    """Decode WAV/3GP/MP4 via ffmpeg bila ada, else WAV PCM langsung.
+
+    ffmpeg dijalankan sebagai subprocess async: memakai subprocess.run() di dalam
+    handler async akan memblokir event loop (semua sesi lain ikut diam) sampai
+    dekode selesai.
+    """
+    import shutil
+    parsed = _decode_wav(raw)
+    if parsed is not None:
+        return parsed
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
         return b"", 0
+
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+            "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(raw), timeout=30)
+    except Exception as exc:                      # termasuk asyncio.TimeoutError
+        log.warning("ffmpeg gagal/timeout (%s)", exc)
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        return b"", 0
+    if proc.returncode != 0 or not out:
+        return b"", 0
+    return out, 16_000
 
 
 def _tone_beep() -> bytes:
@@ -245,7 +330,7 @@ async def _pcm_text_to_wav(text: str) -> bytes:
     except Exception as exc:
         # Backend TTS mati (piper tak terpasang / edge 403 / kunci habis) —
         # jangan bikin whole request 500; kirim nada pengganti + transkrip tetap ada.
-        logging.getLogger("gateway.main").warning("TTS gagal (%s); pakai nada pengganti", exc)
+        log.warning("TTS gagal (%s); pakai nada pengganti", exc)
     pcm = b"".join(chunks) or _tone_beep()
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
@@ -264,6 +349,37 @@ async def rtc_token(device: str = Query(...), token: str = Query(...)):
     return {"token": auth.issue_session_token(device), "ttl": 900}
 
 
+async def _send_text(s: Session, payload: dict) -> None:
+    try:
+        await s.ws.send_text(json.dumps(payload))
+    except Exception as exc:                     # klien sudah pergi — jangan bikin turn meledak
+        log.debug("gagal kirim teks ke %s: %s", s.device, exc)
+
+
+async def _send_state(s: Session, value: str) -> None:
+    await _send_text(s, {"t": "state", "v": value})
+
+
+async def _swap_agent(s: Session, name: str) -> None:
+    """Ganti adapter agent dan tutup yang lama (cegah kebocoran httpx.AsyncClient)."""
+    old = s.agent
+    s.agent = build_agent(name, session_id=f"{s.device}-{int(time.time())}")
+    s.agent_name = name
+    if old is not None and old is not s.agent:
+        try:
+            await old.aclose()
+        except Exception as exc:
+            log.debug("aclose adapter lama gagal: %s", exc)
+
+
+def _log_task_result(task: asyncio.Task) -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        log.error("tugas giliran gagal tak tertangani: %s", exc, exc_info=exc)
+
+
 @app.websocket("/ws")
 async def ws_voice(ws: WebSocket, token: str = Query(default="")):
     device = auth.device_from_token(token) or auth.device_from_header(ws)
@@ -273,11 +389,22 @@ async def ws_voice(ws: WebSocket, token: str = Query(default="")):
     await ws.accept()
 
     s = Session(ws=ws, device=device)
-    s.agent = build_agent(s.agent_name, session_id=f"{device}-{int(time.time())}")
+    await _swap_agent(s, s.agent_name)
     log.info("session open device=%s agent=%s", device, s.agent_name)
 
-    async def send_state(v: str):
-        await ws.send_text(json.dumps({"t": "state", "v": v}))
+    def spawn_turn(pcm: bytes) -> None:
+        """Jalankan satu giliran di background task — referensinya WAJIB disimpan.
+
+        Task yang tidak direferensikan bisa di-GC di tengah jalan, dan exception-nya
+        hilang tanpa jejak. Lihat asyncio docs: "Save a reference to the result".
+        """
+        if len(s.pending) >= MAX_PENDING_TURNS:
+            log.warning("antrean giliran penuh (device=%s); audio terbaru diabaikan", device)
+            return
+        task = asyncio.create_task(handle_turn(s, pcm))
+        s.pending.add(task)
+        task.add_done_callback(s.pending.discard)
+        task.add_done_callback(_log_task_result)
 
     try:
         while True:
@@ -288,51 +415,84 @@ async def ws_voice(ws: WebSocket, token: str = Query(default="")):
             if (data := msg.get("bytes")) is not None:
                 utt = s.feed(data)
                 if utt:
-                    asyncio.create_task(handle_turn(s, utt, send_state))
+                    spawn_turn(utt)
                 continue
 
-            ctrl = json.loads(msg["text"])
+            raw_text = msg.get("text")
+            if not raw_text:
+                continue
+            try:
+                ctrl = json.loads(raw_text)
+            except (json.JSONDecodeError, TypeError):
+                log.debug("frame teks tidak valid dari %s: %r", device, raw_text[:80])
+                continue
             kind = ctrl.get("t")
 
             if kind == "hello":
                 s.rate = int(ctrl.get("rate", 16_000))
                 s.vad_engine = vad.create_vad(sample_rate=s.rate)
-                s.agent_name = ctrl.get("agent") or registry.default_agent()
-                s.agent = build_agent(s.agent_name, session_id=f"{device}-{int(time.time())}")
-                await send_state("listening")
+                await _swap_agent(s, ctrl.get("agent") or registry.default_agent())
+                await _send_state(s, "listening")
             elif kind == "mute":
                 s.muted = bool(ctrl.get("on"))
             elif kind == "end":
                 break
             elif kind == "interrupt":         # barge-in eksplisit dari HP (mis. tombol di jam)
                 s.speaking = False
+            # "voice"/"level" belum dipakai (lihat app/protocol.md)
     except WebSocketDisconnect:
         pass
     finally:
+        for task in list(s.pending):
+            task.cancel()
+        if s.pending:
+            await asyncio.gather(*s.pending, return_exceptions=True)
         if s.agent:
-            await s.agent.aclose()
+            try:
+                await s.agent.aclose()
+            except Exception as exc:
+                log.debug("aclose adapter gagal: %s", exc)
         log.info("session close device=%s dur=%.0fs", device, time.time() - s.started_at)
 
 
-async def handle_turn(s: Session, pcm: bytes, send_state):
+async def handle_turn(s: Session, pcm: bytes) -> None:
     """Satu giliran percakapan. Target: suara pertama keluar < 1,2 s."""
     # BARGE-IN: user mulai bicara -> hentikan TTS yang sedang jalan seketika.
     s.speaking = False
     async with s.turn_lock:
-        await _handle_turn(s, pcm, send_state)
+        await _handle_turn(s, pcm)
 
 
-async def _handle_turn(s: Session, pcm: bytes, send_state):
+async def _handle_turn(s: Session, pcm: bytes) -> None:
+    """Bungkus satu giliran dengan penanganan error.
+
+    Sebelumnya satu exception (ASR down, agent timeout, ffmpeg mati) membuat
+    giliran mati diam-diam: klien hanya melihat state "thinking" selamanya.
+    Sekarang klien selalu menerima {"t":"error"} + state kembali ke "listening".
+    """
     t0 = time.time()
-    await send_state("thinking")
+    try:
+        await _run_turn(s, pcm)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        log.exception("giliran gagal: %s", exc)
+        await _send_text(s, {"t": "error", "msg": f"Gateway gagal memproses giliran ({type(exc).__name__})."})
+    finally:
+        if not s.speaking:                 # jangan menimpa "speaking" milik giliran lain
+            await _send_state(s, "listening")
+        log.info("turn done in %.0f ms", (time.time() - t0) * 1000)
+
+
+async def _run_turn(s: Session, pcm: bytes) -> None:
+    await _send_state(s, "thinking")
 
     # 1) ASR (streaming di produksi; di sini batch per giliran)
     text = await asr.transcribe(pcm, sample_rate=s.rate)
     if not text.strip():
-        await send_state("listening")
         return
-    await s.ws.send_text(json.dumps({"t": "partial", "text": text}))
-    log.info("ASR(%.0fms): %s", (time.time() - t0) * 1000, text)
+    await _send_text(s, {"t": "partial", "text": text})
+    log.info("ASR: %s", text)
 
     # 1b) Router: "pindah ke deepseek", "pakai opencode", dst.
     try:
@@ -342,55 +502,47 @@ async def _handle_turn(s: Session, pcm: bytes, send_state):
     decision = router.route(text, specs, current=s.agent_name)
 
     if decision.meta:
-        await speak(s, f"Sedang memakai agent {s.agent_name}.", send_state)
-        await s.ws.send_text(json.dumps({"t": "final",
-                                         "text": f"agent aktif: {s.agent_name}"}))
-        await send_state("listening")
+        await speak(s, f"Sedang memakai agent {s.agent_name}.")
+        await _send_text(s, {"t": "final", "text": f"agent aktif: {s.agent_name}"})
         return
 
     if decision.switch_to is not None:
-        old = s.agent
-        s.agent_name = decision.switch_to.id
-        s.agent = build_agent(s.agent_name, session_id=f"{s.device}-{int(time.time())}")
-        if old:
-            await old.aclose()
-        await s.ws.send_text(json.dumps({"t": "agent", "id": s.agent_name,
-                                         "label": decision.switch_to.label}))
+        await _swap_agent(s, decision.switch_to.id)
+        await _send_text(s, {"t": "agent", "id": s.agent_name,
+                             "label": decision.switch_to.label})
         log.info("router: ganti agent -> %s", s.agent_name)
         text = decision.rest or f"Baik, sekarang memakai {decision.switch_to.label}."
         if not decision.rest:
-            await speak(s, text, send_state)
-            await s.ws.send_text(json.dumps({"t": "final", "text": text}))
-            await send_state("listening")
+            await speak(s, text)
+            await _send_text(s, {"t": "final", "text": text})
             return
 
     # 2) Agent — kirim, lalu bacakan per kalimat selama masih streaming
-    spoken: list[str] = []
+    chunks: list[str] = []
+    streamer = formatter.SentenceStreamer()
     async for chunk in s.agent.stream(text):
-        spoken.append(chunk)
-        sentence = formatter.take_sentence(spoken)
-        if sentence:
-            await speak(s, sentence, send_state)
+        chunks.append(chunk)
+        for sentence in streamer.feed(chunk):
+            await speak(s, sentence)
 
-    # 3) Sisa + versi teks penuh untuk ditampilkan di jam
-    rest = formatter.flush(spoken)
-    if rest:
-        await speak(s, rest, send_state)
+    # 3) Sisa kalimat (yang belum dibacakan) + versi teks penuh untuk jam
+    for sentence in streamer.flush():
+        await speak(s, sentence)
 
-    full = " ".join(spoken).strip()
-    await s.ws.send_text(json.dumps({"t": "final", "text": full[:900]}))
-    await send_state("listening")
-    log.info("turn done in %.0f ms", (time.time() - t0) * 1000)
+    full = " ".join(chunks).strip()
+    await _send_text(s, {"t": "final", "text": full[:900]})
 
 
-async def speak(s: Session, text: str, send_state):
+async def speak(s: Session, text: str) -> None:
     text = formatter.for_speech(text)
     if not text:
         return
     s.speaking = True
-    await send_state("speaking")
-    async for pcm in tts.stream_pcm16(text, sample_rate=s.rate):
-        if not s.speaking:                 # barge-in: hentikan seketika
-            break
-        await s.ws.send_bytes(pcm)
-    s.speaking = False
+    await _send_state(s, "speaking")
+    try:
+        async for pcm in tts.stream_pcm16(text, sample_rate=s.rate):
+            if not s.speaking:                 # barge-in: hentikan seketika
+                break
+            await s.ws.send_bytes(pcm)
+    finally:
+        s.speaking = False

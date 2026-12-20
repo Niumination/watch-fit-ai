@@ -1,3 +1,4 @@
+"""Formatter: markdown -> kalimat + streaming yang TIDAK mengulang kalimat."""
 from app import formatter
 
 
@@ -8,12 +9,44 @@ def test_strips_markdown_and_code_blocks():
     assert "blok kode" in out
 
 
-def test_take_sentence_waits_for_punctuation():
-    assert formatter.take_sentence(["Halo"]) is None
-    assert formatter.take_sentence(["Halo, ini tes. Lanjut"]) == "Halo, ini tes."
+def test_streamer_waits_for_punctuation():
+    st = formatter.SentenceStreamer()
+    assert st.feed("Halo") == []
+    assert st.feed(", ini tes. ") == ["Halo, ini tes."]
 
 
-def test_flush_limits_sentences():
-    parts = ["Satu. Dua. Tiga. Empat. Lima. Enam."]
-    out = formatter.flush(parts)
-    assert out.count(".") <= formatter.MAX_SENTENCES
+def test_streamer_never_repeats_a_sentence():
+    """Regresi: dulu `take_sentence(parts)` selalu mengembalikan kalimat PERTAMA,
+    jadi kalimat pembuka dibacakan ulang setiap chunk baru masuk."""
+    st = formatter.SentenceStreamer()
+    spoken: list[str] = []
+    for chunk in ["Halo, ini tes pertama. ", "Ini kalimat kedua. ", "Ini kalimat ketiga. "]:
+        spoken += st.feed(chunk)
+    spoken += st.flush()
+    assert spoken == [
+        "Halo, ini tes pertama.",
+        "Ini kalimat kedua.",
+        "Ini kalimat ketiga.",
+    ], spoken
+
+
+def test_streamer_flushes_trailing_sentence_once():
+    st = formatter.SentenceStreamer()
+    assert st.feed("Jawaban tanpa titik di akhir") == []
+    assert st.flush() == ["Jawaban tanpa titik di akhir"]
+    assert st.flush() == []          # tidak boleh diulang
+
+
+def test_streamer_stops_after_max_sentences():
+    st = formatter.SentenceStreamer(max_sentences=2)
+    out = st.feed("Satu. Dua. Tiga. Empat. Lima.")
+    assert out == ["Satu.", "Dua."]
+    assert st.done
+    assert st.feed("Enam. ") == []   # sisa jawaban tetap dikirim sebagai teks, tidak dibacakan
+    assert st.flush() == []
+
+
+def test_streamer_ignores_markdown_leftovers():
+    st = formatter.SentenceStreamer()
+    assert st.feed("---\n\n\n. ") == []
+    assert st.flush() == []
