@@ -12,7 +12,7 @@ Suara selalu lewat HFP ke HP (lihat `docs/01-riset-dan-arsitektur.md §1.3–1.4
 | 2 | **DevEco Studio 3.1** + **SDK API 5/6 (legacy)** | DevEco 5.x/6.x membuat hap yang **ditolak** jam (`Error 40`) — laporan nyata pada GT3/GT5 |
 | 3 | **DevEco Assistant** di HP Android | sumber: AppGallery; pasang hap dari `/sdcard/haps` |
 | 4 | Huawei Health, jam sudah ter-pair | Health yang memegang koneksi BLE |
-| 5 | **Wear Engine JS SDK for lite wearable** | taruh sebagai `src/main/js/default/common/wearengine.js` |
+| 5 | **Wear Engine JS SDK for lite wearable** | taruh sebagai `src/main/js/default/common/wearengine.js` — **WAJIB**: file dengan nama itu di repo ini hanyalah **shim/tiruan** yang selalu melaporkan sukses dan TIDAK mengirim apa pun di perangkat |
 
 ## Langkah build & install
 
@@ -38,6 +38,14 @@ Kalau install gagal, pesan error-nya yang menentukan langkah berikutnya:
 | `47 Invalid value entered for app.apiVersion` | versi API di luar dukungan jam | sama seperti di atas |
 | `10 Internal error` | fitur JS di luar kemampuan lite | hapus fitur/babel modern; ES5 murni |
 | tidak muncul di DevEco Assistant | jam tidak terhubung Health | buka Huawei Health, pastikan ter-pair |
+
+## Peringatan penting soal `common/wearengine.js`
+
+File `common/wearengine.js` di repo ini **bukan** SDK Huawei. Ia hanya meniru bentuk
+pemanggilan (`P2pClient`, `Message`, `Builder`) dan di simulator selalu memanggil
+`onSuccess()` walaupun tidak ada yang terkirim. Kalau log menunjukkan
+`[WearEngine] sent to id.agentcall: ...` di perangkat, berarti SDK asli belum dipasang —
+jangan catat fitur P2P/audio sebagai PASS berdasarkan log itu.
 
 ## Menyambung ke HP (Wear Engine P2P)
 

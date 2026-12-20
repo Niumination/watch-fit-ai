@@ -35,7 +35,7 @@ dan auth berjalan, tanpa perlu HP, tanpa perlu model AI.
 cp .env.example .env
 # set TTS_BACKEND=null dulu supaya bisa menguji: apakah suara user sampai ke gateway?
 docker compose up -d --build
-curl -s localhost:8080/healthz        # {"ok":true}
+curl -s localhost:8091/healthz        # {"ok":true}   (compose memetakan 127.0.0.1:8091 -> 8080)
 docker compose logs -f gateway        # setiap giliran: "ASR(...ms): <transkrip>"
 ```
 
@@ -52,12 +52,18 @@ rantai **mic jam → SCO → HP → WSS → gateway** bekerja sebelum kamu menye
 docker compose up -d --build
 ```
 
-## Suite test (30 tes, < 1 detik)
+## Suite test (66 tes, < 3 detik)
 
 ```bash
 pip install -r requirements-dev.txt
-pytest -q          # 30 passed
+pytest -q          # 66 passed
 ```
+
+CI: workflow pytest sudah disiapkan di [`tools/ci/gateway-tests.yml`](tools/ci/gateway-tests.yml)
+(compile check + `pytest` + selftest). Ia belum aktif karena berada di luar
+`.github/workflows/` — pindahkan dengan
+`git mv gateway/tools/ci/gateway-tests.yml .github/workflows/` supaya setiap push
+yang menyentuh `gateway/` diuji otomatis.
 
 Yang diuji — bukan cuma unit test, tapi termasuk **adapter melawan server palsu sungguhan**
 (`tools/mock_agents.py` meniru opencode/HTTP/OpenAI-compatible, termasuk cek Basic & Bearer auth)
@@ -66,12 +72,27 @@ dan **E2E lewat WebSocket** (token valid/ditolak, satu giliran penuh sampai audi
 | File | Cakupan |
 |---|---|
 | `tests/test_dsp.py` | rms & resample (fallback tanpa `audioop`) |
-| `tests/test_formatter.py` | markdown → kalimat, batas 4 kalimat |
+| `tests/test_audio_decode.py` | PCM mono/s16, WAV 8k/44k1 → 16k, resample |
+| `tests/test_formatter.py` | markdown → kalimat, **tidak ada kalimat yang dibacakan dua kali**, batas 4 kalimat |
 | `tests/test_vad.py` | endpoint 600 ms, mute, ukuran frame per rate |
 | `tests/test_router.py` | "pindah ke opencode", ekor ASR, pertanyaan biasa tidak salah-route |
-| `tests/test_registry.py` | alias, env kurang → fallback echo (bukan crash) |
+| `tests/test_registry.py` | alias **tanpa tabrakan antar agent**, env kurang → fallback echo (bukan crash) |
 | `tests/test_adapters_mock.py` | opencode (auth 401 benar), HTTP generik, OpenAI-compatible SSE |
 | `tests/test_ws_e2e.py` | token palsu ditolak, giliran penuh, event `agent` saat ganti agent |
+| `tests/test_ask_audio.py` | Jalur A: auth, batas 2 MB, WAV masuk/keluar, transkrip non-ASCII tidak 500 |
+| `tests/test_turn_errors.py` | ASR/agent gagal → event `error` + state kembali `listening` (tidak menggantung) |
+| `tests/test_auth.py` | token sesi: kedaluwarsa, tanda tangan palsu, device lain, secret default |
+
+## Catatan backend yang "kelihatan ada" tapi belum
+
+| Setelan | Status sebenarnya |
+|---|---|
+| `VAD_BACKEND=silero` | **belum diimplementasikan** — sekarang hanya memberi peringatan lalu memakai energy VAD (dulu memuat ONNX tapi tidak pernah memakainya) |
+| `TTS_BACKEND` tidak dikenal | peringatan di log + hening 0,3 s (dulu hening tanpa penjelasan) |
+| `ASR_BACKEND=stub` | transkripsi palsu, khusus test; gateway memberi peringatan saat startup |
+
+Saat startup gateway juga memperingatkan bila `GATEWAY_SECRET` masih default atau
+`DEVICE_TOKENS` kosong (tanpa itu semua HP ditolak 401).
 
 ## Routing agent lewat suara
 

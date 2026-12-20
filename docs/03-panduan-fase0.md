@@ -68,7 +68,9 @@ Ini membuktikan mekanisme `self-managed ConnectionService` (dasar Jalur B).
 
 ```bash
 cd phone-android
-./gradlew :app:installDebug      # atau buka di Android Studio → Run
+# Repo belum menyertakan gradle wrapper:
+#   cd phone-android && gradle wrapper --gradle-version 8.11   (sekali saja)
+#   lalu: ./gradlew :app:installDebug — atau buka di Android Studio → Run
 ```
 
 2. Buka app **AgentCall** → izinkan semua permission.
@@ -131,7 +133,7 @@ git clone <repo-mu> && cd gateway
 cp .env.example .env
 # .env: GATEWAY_SECRET=$(openssl rand -hex 32), ASR_BACKEND=stub, TTS_BACKEND=tone, DEFAULT_AGENT=echo
 docker compose up -d --build
-curl -s localhost:8080/healthz
+curl -s localhost:8091/healthz        # compose: 127.0.0.1:8091 -> 8080 di container
 
 # buktikan rantai berjalan sebelum menyentuh HP:
 GATEWAY_SECRET=<secret> python tools/selftest.py

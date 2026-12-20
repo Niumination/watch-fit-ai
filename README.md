@@ -58,11 +58,16 @@ WAV ──Wear Engine P2P──▶ jam ──@system.audio──▶ speaker jam
 # 1) gateway hidup?
 curl -s -o /dev/null -w "%{http_code}\n" https://voice.abstract.biz.id/health   # 200
 
-# 2) selftest gateway (tanpa HP & tanpa API key)
-cd gateway && ./tools/run_selftest.sh
+# 2) selftest gateway (tanpa HP & tanpa API key) + unit test
+cd gateway && bash tools/run_selftest.sh
+cd gateway && pytest -q          # 66 passed
 
 # 3) spike Android: build & jalankan S1–S7
-cd phone-android && ./gradlew :app:installDebug
+#    Repo ini belum menyertakan Gradle wrapper (gradlew). Pilih salah satu:
+#    a) buka phone-android/ di Android Studio lalu Run, atau
+#    b) buat wrapper sekali: cd phone-android && gradle wrapper --gradle-version 8.11
+#       lalu ./gradlew :app:installDebug
+#    c) unduh APK debug dari tab Actions -> workflow "android-apk"
 
 # 4) log Jalur A di HP
 adb logcat | grep -iE "askOnce|ask-audio|sendFileToWatch"

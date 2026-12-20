@@ -1,4 +1,15 @@
 /*
+ * ⚠️ INI BUKAN SDK RESMI HUAWEI — ini SHIM/TIRUAN untuk pengembangan tanpa perangkat.
+ *
+ * Kenapa ditulis begini: API P2P Wear Engine asli tidak tersedia di simulator maupun
+ * di repo ini (lihat "Prasyarat #5" di watch-lite/README.md). Shim ini meniru bentuk
+ * pemanggilannya dan, pada runtime yang tidak punya `FeatureAbility`, SELALU
+ * melaporkan sukses ("sent to ...", onSuccess) supaya UI bisa dikembangkan.
+ *
+ * Konsekuensi: di perangkat nyata file ini TIDAK mengirim apa pun. Jangan pernah
+ * menganggap "P2P jalan" berdasarkan log sukses dari file ini — ganti dengan SDK
+ * resmi (`@hms.wearengine.*`) sebelum menilai fitur ini PASS.
+ *
  * Wear Engine P2P Client SDK (Lite Wearable ES5 Wrapper).
  *
  * Digunakan untuk komunikasi dua arah (P2P) antara app Lite di WATCH FIT 5
